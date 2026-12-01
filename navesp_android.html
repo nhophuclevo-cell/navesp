@@ -1,0 +1,290 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>NavESP Android Controller</title>
+<style>
+  body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }
+  .card { background: #1e293b; border-radius: 12px; padding: 16px; margin-bottom: 14px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.3); }
+  h2 { margin: 0 0 12px; font-size: 18px; color: #38bdf8; }
+  label { display: block; font-size: 13px; color: #94a3b8; margin-bottom: 4px; }
+  input { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 15px; margin-bottom: 10px; }
+  button { width: 100%; padding: 12px; border: none; border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer; margin-bottom: 8px; }
+  .btn-primary { background: #0284c7; color: #fff; }
+  .btn-primary:active { background: #0369a1; }
+  .btn-success { background: #16a34a; color: #fff; }
+  .btn-secondary { background: #334155; color: #e2e8f0; }
+  .btn-row { display: flex; gap: 8px; }
+  .status-box { font-family: monospace; font-size: 12px; background: #020617; padding: 10px; border-radius: 8px; color: #4ade80; min-height: 48px; white-space: pre-wrap; word-break: break-all; }
+  .badge { display: inline-block; padding: 3px 8px; border-radius: 99px; font-size: 12px; background: #dc2626; color: #fff; float: right; }
+  .badge.connected { background: #16a34a; }
+</style>
+</head>
+<body>
+
+<div class="card">
+  <h2>1. Kết nối Bluetooth <span id="bleBadge" class="badge">Chưa kết nối</span></h2>
+  <button class="btn-primary" onclick="connectBLE()">Quét & Kết nối NavESP</button>
+  <div class="btn-row">
+    <button class="btn-secondary" onclick="sendCmd(4)">Chạy thử (SIM)</button>
+    <button class="btn-secondary" onclick="sendCmd(1)">Dừng / Xóa tuyến</button>
+  </div>
+  <div id="statusLog" class="status-box">Trạng thái: Chờ kết nối thiết bị NavESP...</div>
+</div>
+
+<div class="card">
+  <h2>2. Tìm đường & Gửi lộ trình</h2>
+  <label>Điểm xuất phát (Lat, Lon)</label>
+  <input type="text" id="startCoord" placeholder="Ví dụ: 10.9745, 106.4912">
+  <div class="btn-row">
+    <button class="btn-secondary" onclick="useDeviceGPS()">Lấy GPS từ NavESP</button>
+    <button class="btn-secondary" onclick="usePhoneGPS()">Lấy GPS điện thoại</button>
+  </div>
+
+  <label style="margin-top:8px;">Điểm đến (Tên địa điểm hoặc Lat, Lon)</label>
+  <input type="text" id="endQuery" placeholder="Ví dụ: Chợ Củ Chi hoặc 10.7769, 106.7009">
+
+  <label>Máy chủ OSRM</label>
+  <input type="text" id="osrmUrl" value="https://router.project-osrm.org">
+
+  <button class="btn-success" onclick="calculateAndSend()">Tìm đường & Đẩy xuống NavESP</button>
+</div>
+
+<script>
+const SVC_UUID     = '4e415600-ba5e-4c0d-8e2f-6a1b3c5d7e90';
+const ROUTE_UUID   = '4e415600-ba5e-4c0d-8e2f-6a1b3c5d7e91';
+const STATUS_UUID  = '4e415600-ba5e-4c0d-8e2f-6a1b3c5d7e92';
+const CONTROL_UUID = '4e415600-ba5e-4c0d-8e2f-6a1b3c5d7e93';
+
+let bleDevice, routeChar, statusChar, controlChar;
+let lastNavLat = null, lastNavLon = null;
+
+function log(msg) {
+  document.getElementById('statusLog').textContent = msg;
+}
+
+// Bảng tính CRC32 chuẩn (khớp zlib.crc32 của Python)
+const CRC_TABLE = (() => {
+  let c, table = [];
+  for (let n = 0; n < 256; n++) {
+    c = n;
+    for (let k = 0; k < 8; k++) c = ((c & 1) ? (0xEDB88320 ^ (c >>> 1)) : (c >>> 1));
+    table[n] = c;
+  }
+  return table;
+})();
+
+function crc32(uint8arr) {
+  let crc = 0 ^ (-1);
+  for (let i = 0; i < uint8arr.length; i++) {
+    crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ uint8arr[i]) & 0xFF];
+  }
+  return (crc ^ (-1)) >>> 0;
+}
+
+async function connectBLE() {
+  try {
+    log('Đang tìm thiết bị NavESP...');
+    bleDevice = await navigator.bluetooth.requestDevice({
+      filters: [{ name: 'NavESP' }, { services: [SVC_UUID] }],
+      optionalServices: [SVC_UUID]
+    });
+    bleDevice.addEventListener('gattserverdisconnected', () => {
+      document.getElementById('bleBadge').textContent = 'Mất kết nối';
+      document.getElementById('bleBadge').classList.remove('connected');
+    });
+    const server = await bleDevice.gatt.connect();
+    const service = await server.getPrimaryService(SVC_UUID);
+    routeChar   = await service.getCharacteristic(ROUTE_UUID);
+    statusChar  = await service.getCharacteristic(STATUS_UUID);
+    controlChar = await service.getCharacteristic(CONTROL_UUID);
+
+    await statusChar.startNotifications();
+    statusChar.addEventListener('characteristicvaluechanged', e => {
+      parseStatus(e.target.value);
+    });
+
+    document.getElementById('bleBadge').textContent = 'Đã kết nối';
+    document.getElementById('bleBadge').classList.add('connected');
+    log('Đã kết nối thành công với ' + bleDevice.name);
+  } catch (err) {
+    log('Lỗi kết nối BLE: ' + err.message);
+  }
+}
+
+function parseStatus(dv) {
+  if (dv.byteLength < 28) return;
+  const states = ['Chờ (Idle)', 'Đang dẫn đường', 'Lệch tuyến', 'Đã đến nơi'];
+  const state = dv.getUint8(1);
+  const lat = dv.getInt32(4, true) / 1e7;
+  const lon = dv.getInt32(8, true) / 1e7;
+  const spd = (dv.getInt16(12, true) * 0.036).toFixed(1);
+  const dnext = dv.getUint32(16, true);
+  const remain = dv.getUint32(20, true);
+  if (lat !== 0 && lon !== 0) {
+    lastNavLat = lat; lastNavLon = lon;
+  }
+  log(`Trạng thái: ${states[state] || state} | Tốc độ: ${spd} km/h\n` +
+      `Tọa độ NavESP: ${lat.toFixed(6)}, ${lon.toFixed(6)}\n` +
+      `Rẽ tiếp theo: ${dnext}m | Còn lại: ${remain}m`);
+}
+
+async function sendCmd(cmdByte) {
+  if (!controlChar) return alert('Chưa kết nối Bluetooth với NavESP!');
+  try {
+    await controlChar.writeValueWithResponse(new Uint8Array([cmdByte]));
+    log('Đã gửi mã lệnh điều khiển: ' + cmdByte);
+  } catch (err) {
+    log('Lỗi gửi lệnh: ' + err.message);
+  }
+}
+
+function useDeviceGPS() {
+  if (lastNavLat && lastNavLon) {
+    document.getElementById('startCoord').value = `${lastNavLat.toFixed(6)}, ${lastNavLon.toFixed(6)}`;
+  } else {
+    alert('Chưa nhận được tọa độ GPS từ mạch NavESP (cần đưa mạch ra ngoài trời bắt vệ tinh).');
+  }
+}
+
+function usePhoneGPS() {
+  if (!navigator.geolocation) return alert('Trình duyệt không hỗ trợ GPS.');
+  log('Đang lấy GPS từ điện thoại...');
+  navigator.geolocation.getCurrentPosition(pos => {
+    document.getElementById('startCoord').value = `${pos.coords.latitude.toFixed(6)}, ${pos.coords.longitude.toFixed(6)}`;
+    log('Đã lấy tọa độ điện thoại thành công.');
+  }, err => alert('Không lấy được GPS điện thoại: ' + err.message), { enableHighAccuracy: true });
+}
+
+async function resolveCoord(text) {
+  const m = text.trim().match(/^(-?\d+\.?\d*)\s*,\s*(-?\d+\.?\d*)$/);
+  if (m) return [parseFloat(m[1]), parseFloat(m[2])];
+  const url = `https://nominatim.openstreetmap.org/search?q=${encodeURIComponent(text)}&format=json&limit=1&countrycodes=vn`;
+  const res = await fetch(url);
+  const data = await res.json();
+  if (!data || !data.length) throw new Error('Không tìm thấy địa điểm: ' + text);
+  return [parseFloat(data[0].lat), parseFloat(data[0].lon)];
+}
+
+function distMeters(a, b) {
+  const dy = (b[0] - a[0]) * 111320;
+  const dx = (b[1] - a[1]) * 111320 * Math.cos(a[0] * Math.PI / 180);
+  return Math.hypot(dx, dy);
+}
+
+// Đóng gói JSON OSRM thành định dạng nhị phân RTE1 (chuẩn route_bin.py)
+function buildRTE1(route) {
+  const KIND = { 'straight': 0, 'slight right': 1, 'right': 2, 'sharp right': 3, 'uturn': 4, 'sharp left': 5, 'left': 6, 'slight left': 7 };
+  const K_ROUNDABOUT = 8, K_ARRIVE = 9, K_DEPART = 10;
+
+  const pts = route.geometry.coordinates.map(c => [c[1], c[0]]);
+  const steps = [];
+
+  route.legs.forEach((leg, li) => {
+    leg.steps.forEach(s => {
+      const m = s.maneuver;
+      const t = m.type, mod = m.modifier || 'straight';
+      let kind = 0;
+      if (t === 'depart') {
+        if (li > 0) return;
+        kind = K_DEPART;
+      } else if (t === 'arrive') {
+        if (li < route.legs.length - 1) return;
+        kind = K_ARRIVE;
+      } else if (['roundabout', 'rotary', 'roundabout turn'].includes(t)) {
+        kind = K_ROUNDABOUT;
+      } else if (['new name', 'continue'].includes(t) && ['straight', 'slight left', 'slight right'].includes(mod)) {
+        return;
+      } else {
+        kind = KIND[mod] ?? 0;
+      }
+
+      const lat = m.location[1], lon = m.location[0];
+      let bestIdx = 0, bestD = Infinity;
+      for (let i = 0; i < pts.length; i++) {
+        const d = distMeters(pts[i], [lat, lon]);
+        if (d < bestD) { bestD = d; bestIdx = i; }
+      }
+      const exit = (kind === K_ROUNDABOUT) ? (m.exit || 0) : 0;
+      const nameBytes = new TextEncoder().encode(s.name || '').slice(0, 255);
+      steps.push({ idx: bestIdx, kind, exit, nameBytes });
+    });
+  });
+
+  let totalSize = 4 + 4 + pts.length * 8 + 2;
+  steps.forEach(st => { totalSize += 4 + 1 + 1 + 1 + st.nameBytes.length; });
+
+  const buf = new ArrayBuffer(totalSize);
+  const dv = new DataView(buf);
+  const u8 = new Uint8Array(buf);
+  let off = 0;
+
+  u8.set([0x52, 0x54, 0x45, 0x31], off); off += 4; // "RTE1"
+  dv.setUint32(off, pts.length, true); off += 4;
+  for (const [la, lo] of pts) {
+    dv.setInt32(off, Math.round(la * 1e7), true); off += 4;
+    dv.setInt32(off, Math.round(lo * 1e7), true); off += 4;
+  }
+  dv.setUint16(off, steps.length, true); off += 2;
+  for (const st of steps) {
+    dv.setUint32(off, st.idx, true); off += 4;
+    dv.setUint8(off++, st.kind);
+    dv.setUint8(off++, st.exit);
+    dv.setUint8(off++, st.nameBytes.length);
+    u8.set(st.nameBytes, off); off += st.nameBytes.length;
+  }
+  return u8;
+}
+
+async function calculateAndSend() {
+  if (!routeChar) return alert('Vui lòng kết nối Bluetooth với NavESP trước!');
+  try {
+    const startText = document.getElementById('startCoord').value;
+    const endText   = document.getElementById('endQuery').value;
+    const baseUrl   = document.getElementById('osrmUrl').value.replace(/\/+$/, '');
+    if (!startText || !endText) return alert('Vui lòng nhập đủ điểm xuất phát và điểm đến.');
+
+    log('Đang tìm tọa độ và tính lộ trình OSRM...');
+    const [sLat, sLon] = await resolveCoord(startText);
+    const [eLat, eLon] = await resolveCoord(endText);
+
+    const osrmApi = `${baseUrl}/route/v1/driving/${sLon},${sLat};${eLon},${eLat}?overview=full&geometries=geojson&steps=true`;
+    const res = await fetch(osrmApi);
+    const json = await res.json();
+    if (json.code !== 'Ok' || !json.routes.length) throw new Error('OSRM không tìm được đường đi.');
+
+    const rteData = buildRTE1(json.routes[0]);
+    const checksum = crc32(rteData);
+    log(`Đang đẩy tuyến đường (${rteData.length} byte, ${(json.routes[0].distance/1000).toFixed(1)} km) qua BLE...`);
+
+    // 1. Gói mở đầu: [0x01, len(u32), crc(u32)]
+    const startPkt = new ArrayBuffer(9);
+    const sdv = new DataView(startPkt);
+    sdv.setUint8(0, 0x01);
+    sdv.setUint32(1, rteData.length, true);
+    sdv.setUint32(5, checksum, true);
+    await routeChar.writeValueWithResponse(startPkt);
+
+    // 2. Các gói dữ liệu: [0x02, offset(u32), chunk...]
+    const CHUNK = 180;
+    for (let off = 0; off < rteData.length; off += CHUNK) {
+      const slice = rteData.subarray(off, off + CHUNK);
+      const pkt = new Uint8Array(5 + slice.length);
+      const pdv = new DataView(pkt.buffer);
+      pdv.setUint8(0, 0x02);
+      pdv.setUint32(1, off, true);
+      pkt.set(slice, 5);
+      await routeChar.writeValueWithResponse(pkt);
+    }
+
+    // 3. Gói kết thúc: [0x03]
+    await routeChar.writeValueWithResponse(new Uint8Array([0x03]));
+    log(`Hoàn tất! Đã gửi tuyến ${(json.routes[0].distance/1000).toFixed(1)} km xuống NavESP.`);
+  } catch (err) {
+    log('Lỗi: ' + err.message);
+  }
+}
+</script>
+</body>
+</html>
