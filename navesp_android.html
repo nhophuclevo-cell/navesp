@@ -8,17 +8,30 @@
   body { font-family: system-ui, -apple-system, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 16px; }
   .card { background: #1e293b; border-radius: 12px; padding: 16px; margin-bottom: 14px; box-shadow: 0 4px 6px -1px rgba(0,0,0,0.3); }
   h2 { margin: 0 0 12px; font-size: 18px; color: #38bdf8; }
+  h3 { margin: 14px 0 8px; font-size: 14px; color: #cbd5e1; }
   label { display: block; font-size: 13px; color: #94a3b8; margin-bottom: 4px; }
   input { width: 100%; box-sizing: border-box; padding: 10px; border-radius: 8px; border: 1px solid #334155; background: #0f172a; color: #fff; font-size: 15px; margin-bottom: 10px; }
-  button { width: 100%; padding: 12px; border: none; border-radius: 8px; font-size: 15px; font-weight: 600; cursor: pointer; margin-bottom: 8px; }
+  button { width: 100%; padding: 11px; border: none; border-radius: 8px; font-size: 14px; font-weight: 600; cursor: pointer; margin-bottom: 8px; }
   .btn-primary { background: #0284c7; color: #fff; }
   .btn-primary:active { background: #0369a1; }
   .btn-success { background: #16a34a; color: #fff; }
+  .btn-success:active { background: #15803d; }
   .btn-secondary { background: #334155; color: #e2e8f0; }
+  .btn-mode { background: #334155; color: #cbd5e1; margin-bottom: 6px; }
+  .btn-mode.active { background: #0ea5e9; color: #04101c; }
   .btn-row { display: flex; gap: 8px; }
+  .btn-row button { margin-bottom: 8px; }
   .status-box { font-family: monospace; font-size: 12px; background: #020617; padding: 10px; border-radius: 8px; color: #4ade80; min-height: 48px; white-space: pre-wrap; word-break: break-all; }
   .badge { display: inline-block; padding: 3px 8px; border-radius: 99px; font-size: 12px; background: #dc2626; color: #fff; float: right; }
   .badge.connected { background: #16a34a; }
+  .chip-list { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+  .chip { display: inline-flex; align-items: center; gap: 6px; background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 6px 10px; font-size: 13px; }
+  .chip button { width: auto; margin: 0; padding: 0; background: none; color: #38bdf8; font-size: 13px; }
+  .chip .del { color: #f87171; font-weight: bold; }
+  .saved-item { background: #0f172a; border: 1px solid #334155; border-radius: 8px; padding: 10px; margin-bottom: 8px; }
+  .saved-title { font-size: 14px; font-weight: 600; color: #f8fafc; }
+  .saved-meta { font-size: 12px; color: #94a3b8; margin: 4px 0 8px; }
+  .empty-note { font-size: 12px; color: #64748b; font-style: italic; }
 </style>
 </head>
 <body>
@@ -45,10 +58,28 @@
   <label style="margin-top:8px;">Điểm đến (Tên địa điểm hoặc Lat, Lon)</label>
   <input type="text" id="endQuery" placeholder="Ví dụ: Chợ Củ Chi hoặc 10.7769, 106.7009">
 
-  <label>Máy chủ OSRM</label>
-  <input type="text" id="osrmUrl" value="https://router.project-osrm.org">
+  <div class="btn-row">
+    <input type="text" id="placeLabel" placeholder="Tên gợi nhớ (vd: Trường)" style="margin-bottom:8px;">
+    <button class="btn-secondary" onclick="savePlace()" style="width:auto; white-space:nowrap; padding:10px 14px;">Lưu điểm</button>
+  </div>
+  <div id="savedPlacesList" class="chip-list"></div>
+
+  <label>Chế độ máy chủ OSRM</label>
+  <div class="btn-row">
+    <button type="button" id="btnModeMoto" class="btn-mode" onclick="selectServerMode('moto')">Xe máy (Lap)</button>
+    <button type="button" id="btnModeCar" class="btn-mode" onclick="selectServerMode('car')">Ô tô (Demo)</button>
+  </div>
+
+  <label>URL Máy chủ OSRM</label>
+  <input type="text" id="osrmUrl" value="http://192.168.1.219:5000" onchange="onManualUrlChange()">
 
   <button class="btn-success" onclick="calculateAndSend()">Tìm đường & Đẩy xuống NavESP</button>
+  <button type="button" class="btn-secondary" onclick="saveCurrentRoute()">Lưu tuyến vừa tính vào máy</button>
+</div>
+
+<div class="card">
+  <h2>3. Tuyến đường đã lưu (Dùng khi tắt lap / mất mạng)</h2>
+  <div id="savedRoutesList"></div>
 </div>
 
 <script>
@@ -57,8 +88,18 @@ const ROUTE_UUID   = '4e415600-ba5e-4c0d-8e2f-6a1b3c5d7e91';
 const STATUS_UUID  = '4e415600-ba5e-4c0d-8e2f-6a1b3c5d7e92';
 const CONTROL_UUID = '4e415600-ba5e-4c0d-8e2f-6a1b3c5d7e93';
 
+const DEFAULT_MOTO_URL = 'http://192.168.1.219:5000';
+const DEFAULT_CAR_URL  = 'https://router.project-osrm.org';
+const STORAGE_KEYS = {
+  MODE: 'navesp_server_mode_v1',
+  MOTO_URL: 'navesp_moto_url_v1',
+  PLACES: 'navesp_saved_places_v1',
+  ROUTES: 'navesp_saved_routes_v1'
+};
+
 let bleDevice, routeChar, statusChar, controlChar;
 let lastNavLat = null, lastNavLon = null;
+let lastCalculatedRoute = null;
 
 function log(msg) {
   document.getElementById('statusLog').textContent = msg;
@@ -81,6 +122,220 @@ function crc32(uint8arr) {
     crc = (crc >>> 8) ^ CRC_TABLE[(crc ^ uint8arr[i]) & 0xFF];
   }
   return (crc ^ (-1)) >>> 0;
+}
+
+function uint8ToBase64(u8) {
+  let bin = '';
+  const step = 0x8000;
+  for (let i = 0; i < u8.length; i += step) {
+    bin += String.fromCharCode.apply(null, u8.subarray(i, i + step));
+  }
+  return btoa(bin);
+}
+
+function base64ToUint8(b64) {
+  const bin = atob(b64);
+  const u8 = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) u8[i] = bin.charCodeAt(i);
+  return u8;
+}
+
+function loadJSON(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function saveJSON(key, val) {
+  localStorage.setItem(key, JSON.stringify(val));
+}
+
+function selectServerMode(mode) {
+  const motoBtn = document.getElementById('btnModeMoto');
+  const carBtn  = document.getElementById('btnModeCar');
+  const urlInp  = document.getElementById('osrmUrl');
+  const savedMoto = localStorage.getItem(STORAGE_KEYS.MOTO_URL) || DEFAULT_MOTO_URL;
+
+  localStorage.setItem(STORAGE_KEYS.MODE, mode);
+  if (mode === 'car') {
+    carBtn.classList.add('active');
+    motoBtn.classList.remove('active');
+    urlInp.value = DEFAULT_CAR_URL;
+  } else {
+    motoBtn.classList.add('active');
+    carBtn.classList.remove('active');
+    urlInp.value = savedMoto;
+  }
+}
+
+function onManualUrlChange() {
+  const mode = localStorage.getItem(STORAGE_KEYS.MODE) || 'moto';
+  const val = document.getElementById('osrmUrl').value.trim();
+  if (mode === 'moto' && val) {
+    localStorage.setItem(STORAGE_KEYS.MOTO_URL, val);
+  }
+}
+
+function renderSavedPlaces() {
+  const places = loadJSON(STORAGE_KEYS.PLACES, []);
+  const box = document.getElementById('savedPlacesList');
+  if (!places.length) {
+    box.innerHTML = '<span class="empty-note">Chưa có điểm đến lưu sẵn (vd: Trường, Nhà Củ Chi).</span>';
+    return;
+  }
+  box.innerHTML = '';
+  places.forEach((p, idx) => {
+    const chip = document.createElement('div');
+    chip.className = 'chip';
+
+    const pickBtn = document.createElement('button');
+    pickBtn.type = 'button';
+    pickBtn.textContent = p.name;
+    pickBtn.title = p.query;
+    pickBtn.onclick = () => {
+      document.getElementById('endQuery').value = p.query;
+      log(`Đã chọn điểm đến: ${p.name} (${p.query})`);
+    };
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'del';
+    delBtn.textContent = '×';
+    delBtn.onclick = () => deletePlace(idx);
+
+    chip.appendChild(pickBtn);
+    chip.appendChild(delBtn);
+    box.appendChild(chip);
+  });
+}
+
+function savePlace() {
+  const query = document.getElementById('endQuery').value.trim();
+  if (!query) return alert('Nhập Điểm đến trước khi lưu.');
+  const labelInp = document.getElementById('placeLabel');
+  const name = (labelInp.value.trim() || query).slice(0, 32);
+
+  const places = loadJSON(STORAGE_KEYS.PLACES, []);
+  const existed = places.findIndex(item => item.name.toLowerCase() === name.toLowerCase());
+  const item = { name, query };
+  if (existed >= 0) places[existed] = item;
+  else places.unshift(item);
+
+  saveJSON(STORAGE_KEYS.PLACES, places.slice(0, 20));
+  labelInp.value = '';
+  renderSavedPlaces();
+  log(`Đã lưu điểm đến "${name}".`);
+}
+
+function deletePlace(idx) {
+  const places = loadJSON(STORAGE_KEYS.PLACES, []);
+  places.splice(idx, 1);
+  saveJSON(STORAGE_KEYS.PLACES, places);
+  renderSavedPlaces();
+}
+
+function renderSavedRoutes() {
+  const routes = loadJSON(STORAGE_KEYS.ROUTES, []);
+  const box = document.getElementById('savedRoutesList');
+  if (!routes.length) {
+    box.innerHTML = '<span class="empty-note">Chưa có tuyến nào được lưu. Tính tuyến xong bấm "Lưu tuyến vừa tính vào máy".</span>';
+    return;
+  }
+  box.innerHTML = '';
+  routes.forEach((rt, idx) => {
+    const wrap = document.createElement('div');
+    wrap.className = 'saved-item';
+
+    const title = document.createElement('div');
+    title.className = 'saved-title';
+    title.textContent = rt.title;
+
+    const meta = document.createElement('div');
+    meta.className = 'saved-meta';
+    meta.textContent = `${rt.km} km • ${rt.modeLabel} • ${rt.bytes} byte`;
+
+    const row = document.createElement('div');
+    row.className = 'btn-row';
+
+    const sendBtn = document.createElement('button');
+    sendBtn.type = 'button';
+    sendBtn.className = 'btn-success';
+    sendBtn.textContent = 'Đẩy tuyến này xuống NavESP';
+    sendBtn.onclick = () => sendSavedRoute(idx);
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'btn-secondary';
+    delBtn.textContent = 'Xóa';
+    delBtn.style.width = '76px';
+    delBtn.onclick = () => deleteSavedRoute(idx);
+
+    row.appendChild(sendBtn);
+    row.appendChild(delBtn);
+    wrap.appendChild(title);
+    wrap.appendChild(meta);
+    wrap.appendChild(row);
+    box.appendChild(wrap);
+  });
+}
+
+function saveCurrentRoute() {
+  if (!lastCalculatedRoute) {
+    return alert('Hãy bấm "Tìm đường & Đẩy xuống NavESP" ít nhất 1 lần trước để có tuyến lưu lại.');
+  }
+  const routes = loadJSON(STORAGE_KEYS.ROUTES, []);
+  routes.unshift(lastCalculatedRoute);
+  saveJSON(STORAGE_KEYS.ROUTES, routes.slice(0, 10));
+  renderSavedRoutes();
+  log(`Đã lưu tuyến "${lastCalculatedRoute.title}" vào bộ nhớ máy.`);
+}
+
+function deleteSavedRoute(idx) {
+  const routes = loadJSON(STORAGE_KEYS.ROUTES, []);
+  routes.splice(idx, 1);
+  saveJSON(STORAGE_KEYS.ROUTES, routes);
+  renderSavedRoutes();
+}
+
+async function sendSavedRoute(idx) {
+  const routes = loadJSON(STORAGE_KEYS.ROUTES, []);
+  const rt = routes[idx];
+  if (!rt || !rt.b64) return alert('Không tìm thấy dữ liệu tuyến đã lưu.');
+  const rteData = base64ToUint8(rt.b64);
+  await pushRouteToBLE(rteData, rt.km, rt.title);
+}
+
+async function pushRouteToBLE(rteData, kmText, labelText) {
+  if (!routeChar) return alert('Vui lòng kết nối Bluetooth với NavESP trước!');
+  const checksum = crc32(rteData);
+  log(`Đang đẩy "${labelText}" (${rteData.length} byte, ${kmText} km) qua BLE...`);
+
+  // 1. Gói mở đầu: [0x01, len(u32), crc(u32)]
+  const startPkt = new ArrayBuffer(9);
+  const sdv = new DataView(startPkt);
+  sdv.setUint8(0, 0x01);
+  sdv.setUint32(1, rteData.length, true);
+  sdv.setUint32(5, checksum, true);
+  await routeChar.writeValueWithResponse(startPkt);
+
+  // 2. Các gói dữ liệu: [0x02, offset(u32), chunk...]
+  const CHUNK = 180;
+  for (let off = 0; off < rteData.length; off += CHUNK) {
+    const slice = rteData.subarray(off, off + CHUNK);
+    const pkt = new Uint8Array(5 + slice.length);
+    const pdv = new DataView(pkt.buffer);
+    pdv.setUint8(0, 0x02);
+    pdv.setUint32(1, off, true);
+    pkt.set(slice, 5);
+    await routeChar.writeValueWithResponse(pkt);
+  }
+
+  // 3. Gói kết thúc: [0x03]
+  await routeChar.writeValueWithResponse(new Uint8Array([0x03]));
+  log(`Hoàn tất! Đã gửi tuyến "${labelText}" (${kmText} km) xuống NavESP.`);
 }
 
 async function connectBLE() {
@@ -240,9 +495,9 @@ function buildRTE1(route) {
 async function calculateAndSend() {
   if (!routeChar) return alert('Vui lòng kết nối Bluetooth với NavESP trước!');
   try {
-    const startText = document.getElementById('startCoord').value;
-    const endText   = document.getElementById('endQuery').value;
-    const baseUrl   = document.getElementById('osrmUrl').value.replace(/\/+$/, '');
+    const startText = document.getElementById('startCoord').value.trim();
+    const endText   = document.getElementById('endQuery').value.trim();
+    const baseUrl   = document.getElementById('osrmUrl').value.trim().replace(/\/+$/, '');
     if (!startText || !endText) return alert('Vui lòng nhập đủ điểm xuất phát và điểm đến.');
 
     log('Đang tìm tọa độ và tính lộ trình OSRM...');
@@ -255,36 +510,28 @@ async function calculateAndSend() {
     if (json.code !== 'Ok' || !json.routes.length) throw new Error('OSRM không tìm được đường đi.');
 
     const rteData = buildRTE1(json.routes[0]);
-    const checksum = crc32(rteData);
-    log(`Đang đẩy tuyến đường (${rteData.length} byte, ${(json.routes[0].distance/1000).toFixed(1)} km) qua BLE...`);
+    const kmText = (json.routes[0].distance / 1000).toFixed(1);
+    const mode = localStorage.getItem(STORAGE_KEYS.MODE) || 'moto';
+    const modeLabel = mode === 'car' ? 'Ô tô (Demo)' : 'Xe máy (Lap)';
 
-    // 1. Gói mở đầu: [0x01, len(u32), crc(u32)]
-    const startPkt = new ArrayBuffer(9);
-    const sdv = new DataView(startPkt);
-    sdv.setUint8(0, 0x01);
-    sdv.setUint32(1, rteData.length, true);
-    sdv.setUint32(5, checksum, true);
-    await routeChar.writeValueWithResponse(startPkt);
+    lastCalculatedRoute = {
+      title: `${startText} → ${endText}`,
+      km: kmText,
+      modeLabel,
+      bytes: rteData.length,
+      b64: uint8ToBase64(rteData)
+    };
 
-    // 2. Các gói dữ liệu: [0x02, offset(u32), chunk...]
-    const CHUNK = 180;
-    for (let off = 0; off < rteData.length; off += CHUNK) {
-      const slice = rteData.subarray(off, off + CHUNK);
-      const pkt = new Uint8Array(5 + slice.length);
-      const pdv = new DataView(pkt.buffer);
-      pdv.setUint8(0, 0x02);
-      pdv.setUint32(1, off, true);
-      pkt.set(slice, 5);
-      await routeChar.writeValueWithResponse(pkt);
-    }
-
-    // 3. Gói kết thúc: [0x03]
-    await routeChar.writeValueWithResponse(new Uint8Array([0x03]));
-    log(`Hoàn tất! Đã gửi tuyến ${(json.routes[0].distance/1000).toFixed(1)} km xuống NavESP.`);
+    await pushRouteToBLE(rteData, kmText, lastCalculatedRoute.title);
   } catch (err) {
     log('Lỗi: ' + err.message);
   }
 }
+
+// Khởi tạo trạng thái lưu trữ khi mở trang
+selectServerMode(localStorage.getItem(STORAGE_KEYS.MODE) || 'moto');
+renderSavedPlaces();
+renderSavedRoutes();
 </script>
 </body>
 </html>
