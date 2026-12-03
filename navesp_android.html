@@ -522,4 +522,36 @@ async function computeRouteObject() {
     km: kmText,
     modeLabel,
     bytes: rteData.length,
-    b64: uint8To
+    b64: uint8ToBase64(rteData)
+  };
+  lastCalculatedRoute = routeObj;
+  return { routeObj, rteData };
+}
+
+async function calculateAndSaveOnly() {
+  try {
+    const { routeObj } = await computeRouteObject();
+    persistRouteObject(routeObj);
+    log(`Đã tính & lưu sẵn tuyến "${routeObj.title}" (${routeObj.km} km, ${routeObj.bytes} byte) — chưa cần ESP.`);
+  } catch (err) {
+    log('Lỗi: ' + err.message);
+  }
+}
+
+async function calculateAndSend() {
+  if (!routeChar) return alert('Vui lòng kết nối Bluetooth với NavESP trước!');
+  try {
+    const { routeObj, rteData } = await computeRouteObject();
+    await pushRouteToBLE(rteData, routeObj.km, routeObj.title);
+  } catch (err) {
+    log('Lỗi: ' + err.message);
+  }
+}
+
+// Khởi tạo trạng thái lưu trữ khi mở trang
+selectServerMode(localStorage.getItem(STORAGE_KEYS.MODE) || 'moto');
+renderSavedPlaces();
+renderSavedRoutes();
+</script>
+</body>
+</html>
