@@ -74,6 +74,7 @@
   <input type="text" id="osrmUrl" value="http://192.168.1.219:5000" onchange="onManualUrlChange()">
 
   <button class="btn-success" onclick="calculateAndSend()">Tìm đường & Đẩy xuống NavESP</button>
+  <button type="button" class="btn-primary" onclick="calculateAndSaveOnly()">Tính & Lưu tuyến (Không cần ESP)</button>
   <button type="button" class="btn-secondary" onclick="saveCurrentRoute()">Lưu tuyến vừa tính vào máy</button>
 </div>
 
@@ -241,7 +242,7 @@ function renderSavedRoutes() {
   const routes = loadJSON(STORAGE_KEYS.ROUTES, []);
   const box = document.getElementById('savedRoutesList');
   if (!routes.length) {
-    box.innerHTML = '<span class="empty-note">Chưa có tuyến nào được lưu. Tính tuyến xong bấm "Lưu tuyến vừa tính vào máy".</span>';
+    box.innerHTML = '<span class="empty-note">Chưa có tuyến nào được lưu. Tính tuyến xong bấm "Lưu tuyến vừa tính vào máy" hoặc "Tính & Lưu tuyến (Không cần ESP)".</span>';
     return;
   }
   box.innerHTML = '';
@@ -282,14 +283,18 @@ function renderSavedRoutes() {
   });
 }
 
-function saveCurrentRoute() {
-  if (!lastCalculatedRoute) {
-    return alert('Hãy bấm "Tìm đường & Đẩy xuống NavESP" ít nhất 1 lần trước để có tuyến lưu lại.');
-  }
+function persistRouteObject(routeObj) {
   const routes = loadJSON(STORAGE_KEYS.ROUTES, []);
-  routes.unshift(lastCalculatedRoute);
+  routes.unshift(routeObj);
   saveJSON(STORAGE_KEYS.ROUTES, routes.slice(0, 10));
   renderSavedRoutes();
+}
+
+function saveCurrentRoute() {
+  if (!lastCalculatedRoute) {
+    return alert('Chưa có tuyến nào vừa tính để lưu.');
+  }
+  persistRouteObject(lastCalculatedRoute);
   log(`Đã lưu tuyến "${lastCalculatedRoute.title}" vào bộ nhớ máy.`);
 }
 
@@ -492,46 +497,29 @@ function buildRTE1(route) {
   return u8;
 }
 
-async function calculateAndSend() {
-  if (!routeChar) return alert('Vui lòng kết nối Bluetooth với NavESP trước!');
-  try {
-    const startText = document.getElementById('startCoord').value.trim();
-    const endText   = document.getElementById('endQuery').value.trim();
-    const baseUrl   = document.getElementById('osrmUrl').value.trim().replace(/\/+$/, '');
-    if (!startText || !endText) return alert('Vui lòng nhập đủ điểm xuất phát và điểm đến.');
+async function computeRouteObject() {
+  const startText = document.getElementById('startCoord').value.trim();
+  const endText   = document.getElementById('endQuery').value.trim();
+  const baseUrl   = document.getElementById('osrmUrl').value.trim().replace(/\/+$/, '');
+  if (!startText || !endText) throw new Error('Vui lòng nhập đủ điểm xuất phát và điểm đến.');
 
-    log('Đang tìm tọa độ và tính lộ trình OSRM...');
-    const [sLat, sLon] = await resolveCoord(startText);
-    const [eLat, eLon] = await resolveCoord(endText);
+  log('Đang tìm tọa độ và tính lộ trình OSRM...');
+  const [sLat, sLon] = await resolveCoord(startText);
+  const [eLat, eLon] = await resolveCoord(endText);
 
-    const osrmApi = `${baseUrl}/route/v1/driving/${sLon},${sLat};${eLon},${eLat}?overview=full&geometries=geojson&steps=true`;
-    const res = await fetch(osrmApi);
-    const json = await res.json();
-    if (json.code !== 'Ok' || !json.routes.length) throw new Error('OSRM không tìm được đường đi.');
+  const osrmApi = `${baseUrl}/route/v1/driving/${sLon},${sLat};${eLon},${eLat}?overview=full&geometries=geojson&steps=true`;
+  const res = await fetch(osrmApi);
+  const json = await res.json();
+  if (json.code !== 'Ok' || !json.routes.length) throw new Error('OSRM không tìm được đường đi.');
 
-    const rteData = buildRTE1(json.routes[0]);
-    const kmText = (json.routes[0].distance / 1000).toFixed(1);
-    const mode = localStorage.getItem(STORAGE_KEYS.MODE) || 'moto';
-    const modeLabel = mode === 'car' ? 'Ô tô (Demo)' : 'Xe máy (Lap)';
+  const rteData = buildRTE1(json.routes[0]);
+  const kmText = (json.routes[0].distance / 1000).toFixed(1);
+  const mode = localStorage.getItem(STORAGE_KEYS.MODE) || 'moto';
+  const modeLabel = mode === 'car' ? 'Ô tô (Demo)' : 'Xe máy (Lap)';
 
-    lastCalculatedRoute = {
-      title: `${startText} → ${endText}`,
-      km: kmText,
-      modeLabel,
-      bytes: rteData.length,
-      b64: uint8ToBase64(rteData)
-    };
-
-    await pushRouteToBLE(rteData, kmText, lastCalculatedRoute.title);
-  } catch (err) {
-    log('Lỗi: ' + err.message);
-  }
-}
-
-// Khởi tạo trạng thái lưu trữ khi mở trang
-selectServerMode(localStorage.getItem(STORAGE_KEYS.MODE) || 'moto');
-renderSavedPlaces();
-renderSavedRoutes();
-</script>
-</body>
-</html>
+  const routeObj = {
+    title: `${startText} → ${endText}`,
+    km: kmText,
+    modeLabel,
+    bytes: rteData.length,
+    b64: uint8To
